@@ -11,12 +11,12 @@ on:
         description: '上游分支名称'
         required: true
         default: 'master'
+  # 每 24 小时运行一次（UTC，0 点 = 北京时间早 8 点）
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 0 * * *'
   push:
     branches: [ master ]
 
-# ✅ 关键：显式声明写权限，解决 push 403
 permissions:
   contents: write
 
@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout current repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
         fetch-depth: 0
@@ -53,18 +53,7 @@ jobs:
           echo "Changes detected, will sync"
         fi
 
-    - name: Check for local modifications
-      id: check_local_modifications
-      run: |
-        if git diff --quiet HEAD origin/master; then
-          echo "has_local_modifications=false" >> $GITHUB_OUTPUT
-          echo "No local modifications detected"
-        else
-          echo "has_local_modifications=true" >> $GITHUB_OUTPUT
-          echo "Local modifications detected, will force sync with upstream"
-        fi
-
-    - name: Sync with upstream
+    - name: Sync with upstream (fast-forward only)
       if: steps.check_changes.outputs.no_changes == 'false'
       run: |
         UPSTREAM_BRANCH="${{ github.event.inputs.upstream_branch || 'master' }}"
@@ -80,36 +69,55 @@ jobs:
 
         git fetch upstream $UPSTREAM_BRANCH
 
-        # 尝试合并；冲突则以上游为准
-        if ! git merge upstream/$UPSTREAM_BRANCH --no-edit; then
-          echo "检测到合并冲突，强制使用上游版本"
-          git checkout --theirs -- . || true
-          git add -A
-          git commit -m "强制同步：解决合并冲突，使用上游版本" || true
-        fi
+        # 快进优先：只有当本地是上游的“直系祖先”时才快进合并，
+        # 一旦分叉（你 fork 有独立提交）就失败、不硬推，交给下面处理
+        if git merge --ff-only upstream/$UPSTREAM_BRANCH; then
+          echo "✅ 快进合并成功"
 
-        # 恢复工作流文件
-        if [ -d "$BAK" ]; then
-          rm -rf .github/workflows
-          mv "$BAK" .github/workflows
-          git add .github/workflows/
-        fi
+          # 恢复工作流文件（快进可能带上游的 workflows，用备份覆盖回你自己的）
+          if [ -d "$BAK" ]; then
+            rm -rf .github/workflows
+            mv "$BAK" .github/workflows
+            git add .github/workflows/
+            # 工作流文件有变化才补一个提交，避免空提交
+            if ! git diff --cached --quiet; then
+              git commit -m "恢复 fork 工作流文件（快进同步后）"
+            fi
+          fi
 
-        # ✅ 用带 token 的远程地址推送，彻底避开 403
-        git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-        git push origin $CURRENT_BRANCH --force
+          git push origin $CURRENT_BRANCH
+          echo "sync_result=fast_forwarded" >> $GITHUB_OUTPUT
+        else
+          echo "⚠️ 无法快进：本地与上游已分叉，跳过自动同步，不强制推送"
+          echo "sync_result=diverged" >> $GITHUB_OUTPUT
+          # 清理备份，避免残留
+          [ -d "$BAK" ] && rm -rf "$BAK"
+        fi
+      id: sync
 
     - name: Create sync summary
       if: steps.check_changes.outputs.no_changes == 'false'
       run: |
-        echo "## 🔄 同步完成" >> $GITHUB_STEP_SUMMARY
+        RESULT="${{ steps.sync.outputs.sync_result }}"
+        echo "## 🔄 同步结果" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
-        echo "✅ 已成功同步上游仓库的更改" >> $GITHUB_STEP_SUMMARY
-        echo "⚠️ 注意：工作流文件(.github/workflows/)已排除同步" >> $GITHUB_STEP_SUMMARY
+        if [ "$RESULT" = "fast_forwarded" ]; then
+          echo "✅ 已快进同步上游更改（未强制推送）" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "⚠️ 本地与上游已分叉，**未自动同步**（已跳过强推，保护你的自定义提交）" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "如需手动处理，可在本地执行：" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "git fetch upstream" >> $GITHUB_STEP_SUMMARY
+          echo "git rebase upstream/master   # 或 git merge upstream/master" >> $GITHUB_STEP_SUMMARY
+          echo "git push origin master" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+        fi
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "**同步时间:** $(date)" >> $GITHUB_STEP_SUMMARY
         echo "**上游仓库:** ${{ github.event.inputs.upstream_repo || 'vbskycn/iptv' }}" >> $GITHUB_STEP_SUMMARY
         echo "**上游分支:** ${{ github.event.inputs.upstream_branch || 'master' }}" >> $GITHUB_STEP_SUMMARY
+        echo "**同步模式:** 快进优先（分叉则跳过，不强推）" >> $GITHUB_STEP_SUMMARY
 
     - name: No changes notification
       if: steps.check_changes.outputs.no_changes == 'true'
